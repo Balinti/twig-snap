@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Twig Snap — Neon Timing Game</title>
+<meta name="description" content="Swing through a neon forest on one tap. Build SNAP STREAK combos, nail CLUTCH jumps. Free hyper-casual timing game — no download needed.">
+<meta property="og:title" content="Twig Snap — Neon Timing Game">
+<meta property="og:description" content="One tap. Perfect timing. How high can you go before the branch snaps?">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://balinti.github.io/twig-snap/preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Twig Snap">
+<meta name="twitter:description" content="One tap. Perfect timing. Neon forest timing game.">
+<link rel="canonical" href="https://balinti.github.io/twig-snap/">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:#07000f;overflow:hidden}
+canvas{display:block;margin:0 auto;touch-action:none;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const C = document.getElementById('c'), ctx = C.getContext('2d');
+let W, H;
+function rsz() {
+  W = C.width  = Math.min(innerWidth, 430);
+  H = C.height = innerHeight;
+}
+rsz();
+addEventListener('resize', rsz);
+
+// ── Constants ────────────────────────────────────────────
+const ROPE    = 72;   // pendulum rope length
+const BGAP    = 130;  // vertical world-space gap between branches
+const BTK     = 11;   // branch thickness
+const TAU     = Math.PI * 2;
+
+// ── Utilities ────────────────────────────────────────────
+const lerp  = (a, b, t) => a + (b - a) * t;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rnd   = (a, b) => a + Math.random() * (b - a);
+
+// ── State ────────────────────────────────────────────────
+let gs = 'start'; // start | playing | jumping | falling | dead
+let score = 0, best = +localStorage.getItem('ts_best') || 0;
+let streak = 0, branchLanded = 0;
+let cameraY = 0, camTarget = 0; // world-Y at top of screen
+
+// Branches — world coords
+let branches = [], bi = 0; // bi = current branch index
+
+// Pendulum (simple SHM: angle = pAmp * sin(pOmega * pT))
+let pAngle = 0, pAmp = 0.9, pOmega = 3.14, pT = 0;
+
+// Snap timer
+let snapLeft = 4, snapMax = 4;
+
+// Feint state
+let inFeint = false, feintLeft = 0;
+
+// Window (hit zone): player must tap when pAngle is in [winC-winH, winC+winH]
+let winC = 0.55, winH = 0.35;
+
+// Character world position
+let cwx = 0, cwy = 0;
+
+// Jump arc
+let jumping = false, jT = 0, jDur = 0.44;
+let jFx = 0, jFy = 0, jTx = 0, jTy = 0;
+
+// Fall
+let falling = false, fVX = 0, fVY = 0, fT = 0;
+
+// Land bounce
+let landT = 0;
+
+// Effects
+let P   = []; // particles  { wx,wy,vx,vy,life,maxLife,col,r }
+let FT  = []; // float texts { wx,wy,txt,col,size,vy,life,maxLife }
+let skX = 0, skY = 0, skT = 0;
+let bgFlash = { a: 0, col: '#ffffff' };
+let milText = '', milT = 0;
+
+// ── Branch helpers ────────────────────────────────────────
+function bParams(n) {
+  if (n < 10)  return { snap:4.0, per:2.0, amp:0.90, wh:0.35, bw:85 };
+  if (n < 25)  return { snap:3.0, per:1.8, amp:0.85, wh:0.28, bw:72 };
+  if (n < 50)  return { snap:3.0, per:1.6, amp:0.80, wh:0.22, bw:60 };
+  if (n < 80)  return { snap:2.5, per:1.4, amp:0.76, wh:0.18, bw:58 };
+  if (n < 120) return { snap:1.5, per:1.3, amp:0.72, wh:0.16, bw:58 };
+  return              { snap:2.5, per:1.1, amp:0.68, wh:0.14, bw:52 };
+}
+
+function bType(n) {
+  if (n < 10)  return 'normal';
+  if (n < 25)  return 'normal';
+  if (n < 50)  return (n % 7 === 0 ? 'feint'  : 'normal');
+  if (n < 80)  return (n % 5 === 0 ? 'dual'   : 'normal');
+  if (n < 120) return 'rotten';
+  return n % 20 === 0 ? 'speed' : 'normal';
+}
+
+function makeBranch(n, prevX, prevY) {
+  const p = bParams(n);
+  const side = (n % 2 === 0) ? 1 : -1;
+  const ox = side * (W * 0.16 + rnd(0, W * 0.1));
+  const wx = clamp(prevX + ox, p.bw / 2 + 15, W - p.bw / 2 - 15);
+  return { wx, wy: prevY - BGAP, bw: p.bw, n };
+}
+
+function genBranches() {
+  branches = [];
+  const sy = H * 0.62;
+  branches.push({ wx: W / 2, wy: sy, bw: 90, n: 0 });
+  for (let i = 1; i <= 80; i++) {
+    const pr = branches[i - 1];
+    branches.push(makeBranch(i, pr.wx, pr.wy));
+  }
+}
+
+function extendBranches() {
+  if (bi + 15 > branches.length - 5) {
+    for (let i = 0; i < 20; i++) {
+      const pr = branches[branches.length - 1];
+      branches.push(makeBranch(branches.length, pr.wx, pr.wy));
+    }
+  }
+}
+
+// ── Setup pendulum for new current branch ────────────────
+function setupBranch(idx) {
+  const b  = branches[idx];
+  const p  = bParams(b.n);
+  const nt = bType(b.n);
+
+  pAmp   = p.amp;
+  pOmega = TAU / p.per;
+  pT     = 0;
+  pAngle = 0;
+  snapMax = snapLeft = p.snap;
+  inFeint = false; feintLeft = 0;
+
+  // Window center: aim toward next branch
+  const next = branches[idx + 1];
+  winH = p.wh;
+  if (next) {
+    const dx = next.wx - b.wx;
+    winC = Math.sign(dx) * pAmp * 0.63;
+  } else {
+    winC = pAmp * 0.63;
+  }
+}
+
+// ── Particle / text spawners ──────────────────────────────
+function spark(wx, wy, n, col, spd, life) {
+  for (let i = 0; i < n; i++) {
+    const a = rnd(0, TAU);
+    const s = rnd(spd * 0.3, spd);
+    P.push({ wx, wy, vx: Math.cos(a)*s, vy: Math.sin(a)*s, life, maxLife: life, col, r: rnd(2, 5) });
+  }
+}
+
+function floatText(wx, wy, txt, col, size) {
+  FT.push({ wx, wy, txt, col, size: size || 28, vy: -90, life: 1.1, maxLife: 1.1 });
+}
+
+function doShake(mx, my, dur) { skX = mx; skY = my; skT = dur; }
+
+// ── Game init ────────────────────────────────────────────
+function initGame() {
+  score = 0; streak = 0; branchLanded = 0;
+  P = []; FT = []; skT = 0; bgFlash.a = 0; milT = 0;
+  jumping = false; falling = false; landT = 0;
+  bi = 0;
+  genBranches();
+  setupBranch(0);
+  const b = branches[0];
+  cwx = b.wx; cwy = b.wy + ROPE;
+  camTarget = cameraY = b.wy - H * 0.52;
+  gs = 'playing';
+}
+
+// ── Start fall ───────────────────────────────────────────
+function startFall(snapped) {
+  gs = 'falling';
+  fVX = (Math.random() - 0.5) * 130;
+  fVY = -40;
+  fT  = 0;
+  streak = 0;
+  if (snapped) {
+    spark(cwx, cwy, 14, '#ff6600', 200, 0.6);
+    doShake(7, 7, 0.2);
+  } else {
+    spark(cwx, cwy, 8, '#ff4488', 150, 0.5);
+    doShake(5, 5, 0.15);
+  }
+}
+
+// ── Check milestone ──────────────────────────────────────
+function checkMilestone(n) {
+  if ([10, 25, 50, 100, 200].includes(n)) {
+    milText = n + ' BRANCHES!';
+    milT = 1.6;
+    bgFlash.a = 0.55; bgFlash.col = '#ffffff';
+    spark(cwx, cwy, 35, '#ffdd00', 320, 0.9);
+    doShake(9, 9, 0.28);
+  }
+}
+
+// ── Tap handler ──────────────────────────────────────────
+function onTap() {
+  if (gs === 'start') { initGame(); return; }
+  if (gs === 'dead')  { initGame(); return; }
+  if (gs !== 'playing') return;
+
+  const diff = Math.abs(pAngle - winC);
+  if (diff <= winH) {
+    // Hit!
+    const clutch  = (snapLeft / snapMax) < 0.1;
+    const perfect = diff < winH * 0.38;
+    const type    = bType(branches[bi].n);
+
+    let pts = 10 * (streak + 1);
+    if (clutch)  { pts += (type === 'rotten' ? 150 : 50); }
+    if (perfect) { pts += 15; }
+    score += pts;
+    streak++;
+
+    if (clutch) {
+      floatText(cwx, cwy - 20, '+CLUTCH', '#ffcc00', 33);
+      bgFlash.a = 0.4; bgFlash.col = '#ffaa00';
+      spark(cwx, cwy, 22, '#ffcc00', 270, 0.65);
+      doShake(4, 4, 0.1);
+    }
+    if (perfect) floatText(cwx, cwy - 65, 'PERFECT', '#00ffcc', 24);
+
+    // Branch shatter
+    spark(cwx, cwy - ROPE / 2, 15, '#00ffcc', 220, 0.5);
+    doShake(4, 4, 0.1);
+
+    // Start jump arc
+    gs = 'jumping'; jumping = true; jT = 0;
+    jFx = cwx; jFy = cwy;
+    const next = branches[bi + 1];
+    jTx = next.wx; jTy = next.wy + ROPE;
+
+  } else {
+    // Miss
+    streak = 0;
+    floatText(cwx, cwy - 30, 'MISS', '#ff4466', 30);
+    startFall(false);
+  }
+}
+
+C.addEventListener('pointerdown', e => { e.preventDefault(); onTap(); }, { passive: false });
+document.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); onTap(); } });
+
+// Dead-screen share / retry tap
+C.addEventListener('pointerdown', e => {
+  if (gs !== 'dead') return;
+  const r  = C.getBoundingClientRect();
+  const mx = e.clientX - r.left;
+  const my = e.clientY - r.top;
+  // Share button zone  (drawn at H*0.72)
+  if (mx > W/2 - 95 && mx < W/2 + 95 && my > H*0.72 - 25 && my < H*0.72 + 25) {
+    const url = 'https://balinti.github.io/twig-snap/';
+    const txt = `I snapped ${branchLanded} branches in Twig Snap! Score: ${score}. Can you beat me? ${url}`;
+    if (navigator.share) {
+      navigator.share({ title: 'Twig Snap', text: txt, url }).catch(() => {});
+    } else {
+      navigator.clipboard.writeText(txt).catch(() => {});
+      alert('Score copied to clipboard!');
+    }
+    e.stopPropagation();
+  }
+}, { passive: false });
+
+// ── Main update ──────────────────────────────────────────
+let last = 0;
+function update(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+
+  // Screen shake decay
+  if (skT > 0) skT -= dt;
+
+  // BG flash decay
+  bgFlash.a = Math.max(0, bgFlash.a - dt * 3.5);
+
+  // Milestone text decay
+  if (milT > 0) milT -= dt;
+
+  // Particles
+  for (let i = P.length - 1; i >= 0; i--) {
+    const p = P[i];
+    p.wx += p.vx * dt; p.wy += p.vy * dt;
+    p.vx *= 0.91; p.vy *= 0.91;
+    p.life -= dt;
+    if (p.life <= 0) P.splice(i, 1);
+  }
+
+  // Float texts
+  for (let i = FT.length - 1; i >= 0; i--) {
+    const t = FT[i];
+    t.wy += t.vy * dt; t.vy *= 0.92;
+    t.life -= dt;
+    if (t.life <= 0) FT.splice(i, 1);
+  }
+
+  // Camera smooth follow
+  cameraY = lerp(cameraY, camTarget, 1 - Math.pow(0.005, dt));
+
+  if (gs === 'playing') {
+    if (landT > 0) landT = Math.max(0, landT - dt);
+
+    // Feint: freeze pendulum for 0.3s mid-swing
+    const type = bType(branches[bi].n);
+    if (type === 'feint' && !inFeint && snapLeft < snapMax * 0.65) {
+      inFeint = true; feintLeft = 0.3;
+    }
+    if (inFeint) {
+      feintLeft -= dt;
+      if (feintLeft <= 0) inFeint = false;
+    }
+
+    // Pendulum SHM
+    if (!inFeint) {
+      pT += dt;
+      const speedMult = (type === 'speed' && pT < 3) ? 2.8 : 1;
+      pAngle = pAmp * Math.sin(pOmega * speedMult * pT);
+    }
+
+    // Character world pos (hangs from branch)
+    const b = branches[bi];
+    cwx = b.wx + Math.sin(pAngle) * ROPE;
+    cwy = b.wy + Math.cos(pAngle) * ROPE;
+
+    // Snap timer
+    snapLeft -= dt;
+    if (snapLeft <= 0) startFall(true);
+
+  } else if (gs === 'jumping') {
+    jT += dt;
+    const prog  = clamp(jT / jDur, 0, 1);
+    const ease  = 1 - Math.pow(1 - prog, 2);
+    const arcH  = 65;
+    cwx = lerp(jFx, jTx, ease);
+    cwy = lerp(jFy, jTy, ease) - arcH * Math.sin(prog * Math.PI);
+
+    if (jT >= jDur) {
+      // Landed
+      bi++;
+      branchLanded++;
+      score += 5; // bonus for landing
+      checkMilestone(branchLanded);
+      setupBranch(bi);
+      camTarget = branches[bi].wy - H * 0.52;
+      extendBranches();
+      cwx = branches[bi].wx; cwy = branches[bi].wy + ROPE;
+      landT = 0.25;
+      gs = 'playing'; jumping = false;
+    }
+
+  } else if (gs === 'falling') {
+    fT  += dt;
+    cwx += fVX * dt;
+    cwy += fVY * dt;
+    fVY += 900 * dt;
+    fVX *= 0.98;
+
+    // Dead when off-screen
+    if (cwy - cameraY > H + 120 || fT > 2.8) {
+      if (score > best) { best = score; localStorage.setItem('ts_best', best); }
+      gs = 'dead';
+    }
+  }
+}
+
+// ── Background color by altitude ─────────────────────────
+function bgGrad(alt) {
+  if (alt < 25)  return ['#080018', '#12003a'];
+  if (alt < 60)  return ['#001133', '#003388'];
+  if (alt < 100) return ['#220011', '#770033'];
+  return                 ['#eeeeee', '#ffccff'];
+}
+
+// ── Draw ─────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Screen shake offset
+  let sx = 0, sy = 0;
+  if (skT > 0) { sx = skX * (Math.random() - 0.5) * 2; sy = skY * (Math.random() - 0.5) * 2; }
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  // Background gradient
+  const [bc1, bc2] = bgGrad(branchLanded);
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, bc1); bg.addColorStop(1, bc2);
+  ctx.fillStyle = bg; ctx.fillRect(-10, -10, W + 20, H + 20);
+
+  // Subtle grid (early game)
+  if (branchLanded < 25) {
+    ctx.strokeStyle = 'rgba(120,60,220,0.12)'; ctx.lineWidth = 1;
+    const sp = 45;
+    for (let y = ((-cameraY % sp) + sp) % sp; y < H; y += sp) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+    }
+    for (let x = 0; x < W; x += sp) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+    }
+  }
+
+  // BG flash
+  if (bgFlash.a > 0) {
+    ctx.fillStyle = `rgba(255,200,100,${bgFlash.a * 0.28})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // ── Branches ──────────────────────────────────────────
+  branches.forEach((b, i) => {
+    const bsy = b.wy - cameraY;
+    if (bsy < -60 || bsy > H + 60) return;
+
+    const isActive = (i === bi);
+    const isNext   = (i === bi + 1);
+    const type     = bType(b.n);
+    const now      = performance.now() / 1000;
+
+    // Branch color
+    let col = '#00ccaa';
+    if (type === 'rotten') col = '#cc8800';
+    if (type === 'speed')  col = '#ff44ff';
+
+    // Glow
+    ctx.shadowColor = isActive ? col : (isNext ? 'rgba(0,200,150,0.4)' : 'transparent');
+    ctx.shadowBlur  = isActive ? 22 : (isNext ? 10 : 0);
+
+    ctx.fillStyle   = col;
+    ctx.strokeStyle = type === 'rotten' ? '#ffcc00' : 'transparent';
+    ctx.lineWidth   = 2;
+    ctx.beginPath();
+    ctx.roundRect(b.wx - b.bw / 2, bsy - BTK / 2, b.bw, BTK, 5);
+    ctx.fill();
+    if (type === 'rotten') ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Snap timer bar (active branch only)
+    if (isActive && gs === 'playing') {
+      const pct  = clamp(snapLeft / snapMax, 0, 1);
+      const barY = bsy + BTK / 2 + 6;
+      const barW = b.bw;
+      const barH = 5;
+      const bx   = b.wx - barW / 2;
+
+      // Track
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.beginPath(); ctx.roundRect(bx, barY, barW, barH, 3); ctx.fill();
+
+      // Fill: green → yellow → red
+      const rv = pct > 0.5 ? Math.round((1 - pct) * 2 * 255) : 255;
+      const gv = pct > 0.5 ? 200 : Math.round(pct * 2 * 200);
+      if (pct < 0.2) { ctx.shadowColor = '#ff2200'; ctx.shadowBlur = 8 * (Math.sin(now * 12) * 0.5 + 0.5); }
+      ctx.fillStyle = `rgb(${rv},${gv},0)`;
+      ctx.beginPath(); ctx.roundRect(bx, barY, barW * pct, barH, 3); ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    // Hit-window arc indicator (active branch only)
+    if (isActive && (gs === 'playing' || gs === 'jumping')) {
+      const bx2 = b.wx, bsy2 = b.wy - cameraY;
+      ctx.save();
+      ctx.translate(bx2, bsy2);
+
+      // Ghost full arc
+      ctx.beginPath();
+      for (let a = -pAmp; a <= pAmp; a += 0.04) {
+        const px2 = Math.sin(a) * ROPE, py2 = Math.cos(a) * ROPE;
+        a === -pAmp ? ctx.moveTo(px2, py2) : ctx.lineTo(px2, py2);
+      }
+      ctx.strokeStyle = 'rgba(255,255,255,0.07)'; ctx.lineWidth = 2; ctx.stroke();
+
+      // Green window highlight
+      const wa1 = winC - winH, wa2 = winC + winH;
+      ctx.beginPath();
+      for (let a = wa1; a <= wa2; a += 0.02) {
+        const px2 = Math.sin(a) * ROPE, py2 = Math.cos(a) * ROPE;
+        a === wa1 ? ctx.moveTo(px2, py2) : ctx.lineTo(px2, py2);
+      }
+      ctx.strokeStyle = 'rgba(0,255,180,0.75)'; ctx.lineWidth = 5;
+      ctx.shadowColor = '#00ffaa'; ctx.shadowBlur = 10;
+      ctx.stroke(); ctx.shadowBlur = 0;
+
+      ctx.restore();
+    }
+  });
+
+  // ── Rope ────────────────────────────────────────────────
+  if (gs === 'playing' || gs === 'jumping') {
+    const b = branches[bi];
+    ctx.strokeStyle = 'rgba(0,220,160,0.55)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(b.wx, b.wy - cameraY); ctx.lineTo(cwx, cwy - cameraY); ctx.stroke();
+  }
+
+  // ── Character ───────────────────────────────────────────
+  if (gs !== 'dead') {
+    const chsx = cwx, chsy = cwy - cameraY;
+    const hue  = (branchLanded * 9) % 360;
+
+    // Landing squash/stretch
+    let scX = 1, scY = 1;
+    if (landT > 0 && gs === 'playing') {
+      const lp = landT / 0.25;
+      scX = 1 + 0.35 * Math.sin(lp * Math.PI);
+      scY = 1 - 0.28 * Math.sin(lp * Math.PI);
+    }
+
+    // Tail trail
+    for (let i = 7; i > 0; i--) {
+      const ta = -i * 0.055;
+      const tx = chsx + Math.sin(pAngle + ta) * 4 * i * 0.5;
+      const ty = chsy + i * 2.8;
+      ctx.beginPath(); ctx.arc(tx, ty, Math.max(0.5, (7 - i) * 0.7 + 1), 0, TAU);
+      ctx.fillStyle = `hsla(${(hue + i * 18) % 360},100%,70%,${0.55 - i * 0.07})`;
+      ctx.fill();
+    }
+
+    // Body glow
+    ctx.shadowColor = `hsl(${hue},100%,65%)`; ctx.shadowBlur = 20;
+    ctx.save();
+    ctx.translate(chsx, chsy); ctx.scale(scX, scY);
+    ctx.beginPath(); ctx.arc(0, 0, 8, 0, TAU);
+    ctx.fillStyle = `hsl(${hue},100%,65%)`; ctx.fill();
+    ctx.beginPath(); ctx.arc(0, 0, 4, 0, TAU);
+    ctx.fillStyle = '#ffffff'; ctx.fill();
+    ctx.restore();
+    ctx.shadowBlur = 0;
+  }
+
+  // ── Falling spin ─────────────────────────────────────────
+  if (gs === 'falling') {
+    const alpha = Math.max(0, 1 - fT * 0.55);
+    ctx.save();
+    ctx.translate(cwx, cwy - cameraY); ctx.rotate(fT * 9);
+    ctx.beginPath(); ctx.arc(0, 0, 8, 0, TAU);
+    ctx.fillStyle = `rgba(255,80,120,${alpha})`;
+    ctx.shadowColor = '#ff4466'; ctx.shadowBlur = 14; ctx.fill();
+    ctx.restore(); ctx.shadowBlur = 0;
+  }
+
+  // ── Particles ────────────────────────────────────────────
+  P.forEach(p => {
+    const alpha = p.life / p.maxLife;
+    const hx = Math.round(alpha * 255).toString(16).padStart(2, '0');
+    ctx.beginPath(); ctx.arc(p.wx, p.wy - cameraY, p.r * alpha, 0, TAU);
+    ctx.fillStyle = p.col + hx; ctx.fill();
+  });
+
+  // ── Float texts ──────────────────────────────────────────
+  FT.forEach(t => {
+    const alpha = t.life / t.maxLife;
+    ctx.font = `bold ${t.size}px 'Segoe UI',sans-serif`;
+    ctx.textAlign = 'center'; ctx.globalAlpha = alpha;
+    ctx.fillStyle = t.col; ctx.shadowColor = t.col; ctx.shadowBlur = 10;
+    ctx.fillText(t.txt, t.wx, t.wy - cameraY);
+    ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  });
+
+  // ── HUD ──────────────────────────────────────────────────
+  const now2 = performance.now() / 1000;
+
+  // Streak counter
+  if (streak > 0 && (gs === 'playing' || gs === 'jumping')) {
+    const pulse = streak >= 6 ? 0.85 + 0.15 * Math.sin(now2 * 8) : 1;
+    ctx.font = `bold ${Math.round(50 * pulse)}px 'Segoe UI',sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = streak >= 6 ? '#ff88ff' : '#00ffcc';
+    ctx.shadowBlur  = streak >= 6 ? 22 : 9;
+    ctx.fillText(`×${streak}`, W / 2, 72);
+    ctx.shadowBlur = 0;
+  }
+
+  // Score
+  ctx.font = 'bold 26px "Segoe UI",sans-serif';
+  ctx.textAlign = 'right'; ctx.fillStyle = 'rgba(255,255,255,0.88)';
+  ctx.fillText(score, W - 18, 38);
+  ctx.font = '14px "Segoe UI",sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.38)';
+  ctx.fillText('best ' + best, W - 18, 58);
+
+  // Milestone burst text
+  if (milT > 0) {
+    const prog = milT / 1.6;
+    ctx.font = `bold ${Math.round(44 * (1.3 - prog * 0.3))}px 'Segoe UI',sans-serif`;
+    ctx.textAlign = 'center'; ctx.globalAlpha = Math.min(1, prog * 4);
+    ctx.fillStyle = '#ffdd00'; ctx.shadowColor = '#ffaa00'; ctx.shadowBlur = 28;
+    ctx.fillText(milText, W / 2, H * 0.32 + 20 * (1 - prog));
+    ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  }
+
+  // ── Start screen ──────────────────────────────────────────
+  if (gs === 'start') {
+    ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fillRect(0, 0, W, H);
+
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 58px "Segoe UI",sans-serif';
+    ctx.fillStyle = '#00ffcc'; ctx.shadowColor = '#00ffcc'; ctx.shadowBlur = 30;
+    ctx.fillText('TWIG', W / 2, H * 0.28);
+    ctx.fillStyle = '#ff44ff'; ctx.shadowColor = '#ff44ff';
+    ctx.fillText('SNAP', W / 2, H * 0.28 + 64);
+    ctx.shadowBlur = 0;
+
+    ctx.font = '18px "Segoe UI",sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.78)';
+    ctx.fillText('Tap in the green zone to jump', W / 2, H * 0.28 + 115);
+    ctx.fillText("Don't let the branch snap!", W / 2, H * 0.28 + 140);
+
+    if (best > 0) {
+      ctx.font = '16px "Segoe UI",sans-serif';
+      ctx.fillStyle = 'rgba(255,220,0,0.88)';
+      ctx.fillText('Best: ' + best, W / 2, H * 0.28 + 172);
+    }
+
+    const pulse2 = 0.6 + 0.4 * Math.sin(now2 * 3);
+    ctx.font = `bold 24px "Segoe UI",sans-serif`;
+    ctx.fillStyle = `rgba(255,255,255,${pulse2})`;
+    ctx.fillText('TAP TO PLAY', W / 2, H * 0.68);
+
+    // Tip icons
+    ctx.font = '13px "Segoe UI",sans-serif';
+    ctx.fillStyle = 'rgba(180,180,180,0.6)';
+    ctx.fillText('CLUTCH — jump in last 10% of snap timer for bonus', W / 2, H * 0.76);
+    ctx.fillText('SNAP STREAK ×6 = max multiplier', W / 2, H * 0.80);
+  }
+
+  // ── Dead / game-over screen ───────────────────────────────
+  if (gs === 'dead') {
+    ctx.fillStyle = 'rgba(0,0,18,0.84)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+
+    ctx.font = 'bold 44px "Segoe UI",sans-serif';
+    ctx.fillStyle = '#ff4466'; ctx.shadowColor = '#ff4466'; ctx.shadowBlur = 20;
+    ctx.fillText('SNAPPED', W / 2, H * 0.24);
+    ctx.shadowBlur = 0;
+
+    ctx.font = `bold 76px "Segoe UI",sans-serif`;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(score, W / 2, H * 0.4);
+
+    ctx.font = '17px "Segoe UI",sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.fillText(branchLanded + ' branches', W / 2, H * 0.48);
+
+    if (score >= best && score > 0) {
+      ctx.font = 'bold 22px "Segoe UI",sans-serif';
+      ctx.fillStyle = '#ffdd00'; ctx.shadowColor = '#ffdd00'; ctx.shadowBlur = 16;
+      ctx.fillText('★  NEW BEST  ★', W / 2, H * 0.56);
+      ctx.shadowBlur = 0;
+    } else if (best > 0) {
+      ctx.font = '15px "Segoe UI",sans-serif';
+      ctx.fillStyle = 'rgba(255,220,0,0.65)';
+      ctx.fillText('Best: ' + best, W / 2, H * 0.56);
+    }
+
+    // Play Again button
+    const btnY = H * 0.64;
+    ctx.fillStyle = '#00ffcc';
+    ctx.beginPath(); ctx.roundRect(W/2 - 95, btnY - 22, 190, 46, 23); ctx.fill();
+    ctx.font = 'bold 20px "Segoe UI",sans-serif'; ctx.fillStyle = '#000';
+    ctx.fillText('PLAY AGAIN', W / 2, btnY + 7);
+
+    // Share button
+    const sbY = H * 0.72;
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(W/2 - 95, sbY - 22, 190, 46, 23); ctx.stroke();
+    ctx.font = 'bold 18px "Segoe UI",sans-serif'; ctx.fillStyle = 'rgba(255,255,255,0.82)';
+    ctx.fillText('📤 SHARE SCORE', W / 2, sbY + 7);
+
+    // Encouragement
+    const tips = [
+      'Hit CLUTCH jumps for 50pt bonus',
+      'Build streak ×6 for max multiplier',
+      'Feints pause the swing — wait for it',
+      'Rotten branches (gold) snap fast but CLUTCH gives ×3',
+    ];
+    const tip = tips[branchLanded % tips.length];
+    ctx.font = '13px "Segoe UI",sans-serif';
+    ctx.fillStyle = 'rgba(180,180,180,0.55)';
+    ctx.fillText(tip, W / 2, H * 0.86);
+  }
+
+  ctx.restore();
+}
+
+// ── Loop ─────────────────────────────────────────────────
+function loop(now) { update(now); draw(); requestAnimationFrame(loop); }
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
